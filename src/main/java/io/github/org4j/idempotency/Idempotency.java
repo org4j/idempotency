@@ -1,6 +1,6 @@
 package io.github.org4j.idempotency;
 
-import io.github.org4j.error.GeneralException;
+import io.github.org4j.error.exception.GeneralException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
@@ -83,7 +83,7 @@ public class Idempotency {
       @Nullable Duration keep,
       @Nullable Duration inProgressTimeout,
       Clock clock) {
-    var target = name(schema) + "." + name(table);
+    String target = name(schema) + "." + name(table);
     this.jdbc = JdbcClient.create(dataSource);
     // The claim, the answer and the release commit at once, whatever transaction the caller is in:
     // a concurrent request must see them.
@@ -133,7 +133,7 @@ public class Idempotency {
       ownTransaction(() -> jdbc.sql(release).param("client", clientId).param("key", key).update());
       throw refused;
     }
-    var kept = json.writeValueAsString(response);
+    String kept = json.writeValueAsString(response);
     if (TransactionSynchronizationManager.isSynchronizationActive()) {
       TransactionSynchronizationManager.registerSynchronization(
           new TransactionSynchronization() {
@@ -173,7 +173,7 @@ public class Idempotency {
   private int claim(String clientId, String key, String requestHash) {
     return ownTransaction(
         () -> {
-          var now = clock.instant();
+          Instant now = clock.instant();
           if (inProgressTimeout != null) {
             forget(expireInProgress, clientId, key, now.minus(inProgressTimeout));
           }
@@ -208,7 +208,7 @@ public class Idempotency {
   }
 
   private <T> Result<T> earlier(String clientId, String key, String requestHash, Class<T> type) {
-    var kept =
+    Idempotency.Kept kept =
         jdbc.sql(find)
             .param("client", clientId)
             .param("key", key)

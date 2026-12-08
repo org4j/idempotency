@@ -4,8 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.zaxxer.hikari.HikariDataSource;
-import io.github.org4j.error.GeneralException;
-import io.github.org4j.error.StatusThrowable;
+import io.github.org4j.error.exception.GeneralException;
+import io.github.org4j.error.exception.StatusThrowable;
 import io.github.org4j.persistence.ModulePersistence;
 import java.time.Clock;
 import java.time.Duration;
@@ -16,9 +16,11 @@ import java.util.ResourceBundle;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import liquibase.integration.spring.SpringLiquibase;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterAll;
@@ -29,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.io.DefaultResourceLoader;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
+import org.springframework.orm.jpa.LocalContainerEntityManagerFactoryBean;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
@@ -62,14 +65,16 @@ class IdempotencyIT {
     dataSource.setPassword(POSTGRES.getPassword());
     jdbc = JdbcClient.create(dataSource);
     jdbc.sql("CREATE SCHEMA note").update();
-    var liquibase = ModulePersistence.liquibase("note", "db/changelog/note.yaml", dataSource);
+    SpringLiquibase liquibase =
+        ModulePersistence.liquibase("note", "db/changelog/note.yaml", dataSource);
     liquibase.setResourceLoader(new DefaultResourceLoader());
     try {
       liquibase.afterPropertiesSet();
     } catch (Exception e) {
       throw new IllegalStateException(e);
     }
-    var factory = ModulePersistence.entityManagerFactory("note", IdempotencyIT.class, dataSource);
+    LocalContainerEntityManagerFactoryBean factory =
+        ModulePersistence.entityManagerFactory("note", IdempotencyIT.class, dataSource);
     factory.afterPropertiesSet();
     transactionManager =
         ModulePersistence.transactionManager(Objects.requireNonNull(factory.getObject()));
@@ -94,8 +99,10 @@ class IdempotencyIT {
 
     @Test
     void aRetryGetsTheFirstAnswerAndTheWorkRunsOnce() {
-      var first = idempotency.execute(CLIENT, "k1", "h1", Answer.class, IdempotencyIT.this::note);
-      var retry = idempotency.execute(CLIENT, "k1", "h1", Answer.class, IdempotencyIT.this::note);
+      Idempotency.Result<IdempotencyIT.Answer> first =
+          idempotency.execute(CLIENT, "k1", "h1", Answer.class, IdempotencyIT.this::note);
+      Idempotency.Result<IdempotencyIT.Answer> retry =
+          idempotency.execute(CLIENT, "k1", "h1", Answer.class, IdempotencyIT.this::note);
 
       assertThat(first.replayed()).isFalse();
       assertThat(retry.replayed()).isTrue();
@@ -105,8 +112,10 @@ class IdempotencyIT {
 
     @Test
     void workWithoutAnAnswerIsReplayedEmpty() {
-      var first = idempotency.run(CLIENT, "k-void", "h1", runs::incrementAndGet);
-      var retry = idempotency.run(CLIENT, "k-void", "h1", runs::incrementAndGet);
+      Idempotency.Result<Void> first =
+          idempotency.run(CLIENT, "k-void", "h1", runs::incrementAndGet);
+      Idempotency.Result<Void> retry =
+          idempotency.run(CLIENT, "k-void", "h1", runs::incrementAndGet);
       assertThat(first.replayed()).isFalse();
       assertThat(retry.replayed()).isTrue();
       assertThat(retry.response()).isNull();
@@ -124,7 +133,7 @@ class IdempotencyIT {
     @Test
     void twoClientsMayUseOneKey() {
       idempotency.execute(CLIENT, "k3", "h1", Answer.class, IdempotencyIT.this::note);
-      var other =
+      Idempotency.Result<IdempotencyIT.Answer> other =
           idempotency.execute("client-2", "k3", "h2", Answer.class, IdempotencyIT.this::note);
       assertThat(other.replayed()).isFalse();
     }
@@ -170,7 +179,7 @@ class IdempotencyIT {
 
     @Test
     void withAnInProgressTimeoutItRunsAgainOnceThatHasPassed() {
-      var rerunnable = idempotency(null, Duration.ofMinutes(2), Clock.systemUTC());
+      Idempotency rerunnable = idempotency(null, Duration.ofMinutes(2), Clock.systemUTC());
       unknownOutcome(rerunnable, "k-crashed");
       assertFails(
           () ->
@@ -179,7 +188,7 @@ class IdempotencyIT {
 
       jdbc.sql("UPDATE note.note_idempotency SET created_at = now() - interval '3 minutes'")
           .update();
-      var rerun =
+      Idempotency.Result<IdempotencyIT.Answer> rerun =
           rerunnable.execute(CLIENT, "k-crashed", "h1", Answer.class, IdempotencyIT.this::note);
       assertThat(rerun.replayed()).isFalse();
       assertThat(runs).hasValue(2);
@@ -187,7 +196,7 @@ class IdempotencyIT {
 
     @Test
     void anInProgressTimeoutNeverFreesAnAnsweredKey() {
-      var rerunnable = idempotency(null, Duration.ofMinutes(2), Clock.systemUTC());
+      Idempotency rerunnable = idempotency(null, Duration.ofMinutes(2), Clock.systemUTC());
       rerunnable.execute(CLIENT, "k-answered", "h1", Answer.class, IdempotencyIT.this::note);
       jdbc.sql("UPDATE note.note_idempotency SET created_at = now() - interval '1 day'").update();
       assertThat(
@@ -203,9 +212,10 @@ class IdempotencyIT {
 
     @Test
     void concurrentRequestsWithOneKeyRunTheWorkOnce() throws Exception {
-      var replies = new ArrayList<Future<Idempotency.Result<Answer>>>();
-      try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
-        var start = new CountDownLatch(1);
+      ArrayList<Future<Idempotency.Result<IdempotencyIT.Answer>>> replies =
+          new ArrayList<Future<Idempotency.Result<Answer>>>();
+      try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+        CountDownLatch start = new CountDownLatch(1);
         for (int i = 0; i < 10; i++) {
           replies.add(
               pool.submit(
@@ -217,9 +227,10 @@ class IdempotencyIT {
         }
         start.countDown();
       }
-      var answered = new ArrayList<Idempotency.Result<Answer>>();
-      var inProgress = 0;
-      for (var reply : replies) {
+      ArrayList<Idempotency.Result<IdempotencyIT.Answer>> answered =
+          new ArrayList<Idempotency.Result<Answer>>();
+      int inProgress = 0;
+      for (Future<Idempotency.Result<IdempotencyIT.Answer>> reply : replies) {
         try {
           answered.add(reply.get());
         } catch (ExecutionException e) {
@@ -243,20 +254,21 @@ class IdempotencyIT {
 
     @Test
     void workInATransactionThatCommitsIsAnsweredOnceItHas() {
-      var transaction = new TransactionTemplate(transactionManager);
-      var first =
+      TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+      Idempotency.Result<IdempotencyIT.Answer> first =
           transaction.execute(
               status ->
                   idempotency.execute(
                       CLIENT, "k-tx", "h1", Answer.class, IdempotencyIT.this::noteInTransaction));
-      var retry = idempotency.execute(CLIENT, "k-tx", "h1", Answer.class, IdempotencyIT.this::note);
+      Idempotency.Result<IdempotencyIT.Answer> retry =
+          idempotency.execute(CLIENT, "k-tx", "h1", Answer.class, IdempotencyIT.this::note);
       assertThat(retry.replayed()).isTrue();
       assertThat(retry.response()).isEqualTo(Objects.requireNonNull(first).response());
     }
 
     @Test
     void workInATransactionThatRollsBackIsNoAnswerToReplay() {
-      var transaction = new TransactionTemplate(transactionManager);
+      TransactionTemplate transaction = new TransactionTemplate(transactionManager);
       transaction.executeWithoutResult(
           status -> {
             idempotency.execute(
@@ -277,7 +289,7 @@ class IdempotencyIT {
 
     @Test
     void aKeyOlderThanItsKeepIsFreeAgain() {
-      var kept = idempotency(Duration.ofHours(1), null, Clock.systemUTC());
+      Idempotency kept = idempotency(Duration.ofHours(1), null, Clock.systemUTC());
       kept.execute(CLIENT, "k8", "h1", Answer.class, IdempotencyIT.this::note);
       jdbc.sql("UPDATE note.note_idempotency SET created_at = now() - interval '2 hours'").update();
 
@@ -289,7 +301,7 @@ class IdempotencyIT {
 
     @Test
     void theKeysAgeIsTheClocksNotTheDatabases() {
-      var ahead =
+      Idempotency ahead =
           idempotency(
               null, Duration.ofMinutes(2), Clock.offset(Clock.systemUTC(), Duration.ofDays(1)));
       unknownOutcome(ahead, "k-clock");
@@ -347,14 +359,14 @@ class IdempotencyIT {
 
   private Answer note() {
     runs.incrementAndGet();
-    var id = UUID.randomUUID();
+    UUID id = UUID.randomUUID();
     jdbc.sql("INSERT INTO note.note (id) VALUES (:id)").param("id", id).update();
     return new Answer(id);
   }
 
   private Answer noteInTransaction() {
     runs.incrementAndGet();
-    var id = UUID.randomUUID();
+    UUID id = UUID.randomUUID();
     JdbcClient.create(new TransactionAwareDataSourceProxy(dataSource))
         .sql("INSERT INTO note.note (id) VALUES (:id)")
         .param("id", id)

@@ -1,6 +1,6 @@
 package io.github.org4j.idempotency;
 
-import io.github.org4j.error.StatusThrowable;
+import io.github.org4j.error.exception.StatusThrowable;
 
 /** The codes of the {@code GeneralException}s {@link Idempotency} throws. */
 public enum IdempotencyExceptionStatus implements StatusThrowable {
